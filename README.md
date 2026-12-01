@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="assets/isa-owl.png" width="64" height="64" alt=""><br>
+  <img src="assets/isa-owl-full.webp" width="192" alt="The ISA-Distill owl mixes evidence-seeking and fact-use scores above an open book."><br>
   ISA-Distill
 </h1>
 
