@@ -19,6 +19,7 @@
 </p>
 
 The 3B checkpoint is available on Hugging Face. Training code is coming soon.
+The full code will be released upon acceptance of the paper.
 
 ## Why does the student search?
 
