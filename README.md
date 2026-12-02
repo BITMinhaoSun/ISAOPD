@@ -18,7 +18,7 @@
   <a href="#citation">Citation</a>
 </p>
 
-The 3B checkpoint is available on Hugging Face. Training code is coming soon.
+The 3B checkpoint is available on Hugging Face. Our [core implementation](isa_sd/) is now public.
 The full code will be released upon acceptance of the paper.
 
 ## Why does the student search?

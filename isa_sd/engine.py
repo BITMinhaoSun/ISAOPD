@@ -23,7 +23,7 @@ class ISAEngine:
     def __init__(self, backend, tokenizer, settings, *, focus_client=None, focus_audit=None, http_error_log=None):
         self.backend, self.tokenizer, self.cfg = backend, tokenizer, settings
         if settings.get("focus_provider") == "external_api" and settings.get("verify_focus", False):
-            raise ValueError("isa_opd_external uses one-pass selection; verify_focus must be false")
+            raise ValueError("external_api requires verify_focus=false for one-pass selection")
         self.focus_provider = settings.get("focus_provider", "actor")
         if self.focus_provider not in ("actor", "external_api"):
             raise ValueError("focus_provider must be actor or external_api")
@@ -37,8 +37,7 @@ class ISAEngine:
                 focus_client = ExternalFocusClient(api, http_error_log=http_error_log)
         if self.focus_provider == "actor" and focus_client is not None:
             raise ValueError("external focus client requires focus_provider=external_api")
-        # Only focus selection and semantic verification may use this client.
-        # Probe NLL and every teacher/student scoring call retain self.backend.
+        # The external client selects facts. The student backend scores probes and teacher views.
         self.focus_client, self.focus_audit = focus_client, focus_audit
         from .calibration import configured_fixed_curve
         self.curve = configured_fixed_curve(settings, settings.get("model_path", "Qwen2.5-7B-Instruct"))
@@ -73,8 +72,7 @@ class ISAEngine:
                                         error_code=code, pending_requests=len(entries),
                                         index=None, attempts=None, status_code=None, finish_reason=None)
                     if isinstance(exc, ExternalFocusError):
-                        # An index belongs to this RPC batch, not to all selected
-                        # chunks. Never use negative/bool/out-of-range indices.
+                        # The error index identifies a request within this batch.
                         if type(exc.index) is int and 0 <= exc.index < len(entries):
                             error_record.update(index=exc.index, key=entries[exc.index][0])
                         if type(exc.attempts) is int and 0 <= exc.attempts <= 20:
@@ -182,8 +180,7 @@ class ISAEngine:
                     continue
                 if not chunk.activity.valid or chunk.activity.kind not in ("search", "nonsearch"):
                     continue
-                # Selection never depends on the final answer/reward, even for
-                # the hard-gate ablation. That gate is applied in the trainer.
+                # Check eligibility for supervision at the current action.
                 if not opd_gate_open(ep, chunk, "local_valid"):
                     item["focus"] = Focus(reason="opd_gate_closed")
                     continue
@@ -194,8 +191,7 @@ class ISAEngine:
                     item["focus"] = Focus(reason="no_reference_evidence")
                     continue
                 if self.focus_provider == "external_api" and inp.dataset == "nq":
-                    # NQ has no candidate supporting facts: bind the original QA
-                    # locally. Never ask an API to rewrite annotated answers.
+                    # NQ provides an annotated answer for the original question.
                     if inp.activity.kind != "search":
                         item["focus"] = Focus(reason="nq_nonsearch_no_assertion_mapping")
                         self.stats["focus/nq_nonsearch_skipped"] += 1
@@ -231,7 +227,7 @@ class ISAEngine:
                                            actor_seed=self.cfg["seed"] + self.snapshot)
             for (key, _), output in zip(entries, outputs):
                 if getattr(output, "api_failed", False):
-                    # Exhausted transport attempts apply only to this selection batch.
+                    # A failed selection falls back to GRPO for its chunks in this batch.
                     failed_keys.add(key)
                     self.stats["focus_api/grpo_fallback_requests"] += 1
                     if self.focus_audit:
@@ -242,8 +238,7 @@ class ISAEngine:
                 self.cache[key] = (validate_external_focus if self.focus_provider == "external_api" else validate_focus)(output.text, keys[key]["input"])
                 self._observe_focus(key, keys[key], output, self.cache[key], stage="selection",
                                     messages=(external_selection_messages(keys[key]["input"]) if self.focus_provider == "external_api" else selection_messages(keys[key]["input"])))
-        # A short, frozen-snapshot semantic check catches relation/type errors
-        # that word matching cannot. NQ is already bound to its exact gold QA.
+        # The actor can optionally review selected facts against the cited evidence.
         if self.cfg.get("verify_focus", False):
             reviews = []
             for key, item in keys.items():
@@ -294,8 +289,7 @@ class ISAEngine:
 
     @staticmethod
     def _distinct_student_rows(prompts, responses, count):
-        # Lifetime is one score call on the current actor, including during resume.
-        # Keep prompt/response boundaries in the key even if their concatenation matches.
+        # Matching rows must share both the prompt and the response within this call.
         first = {}
         duplicates = {}
         for i in range(count):
@@ -318,10 +312,8 @@ class ISAEngine:
                 student_indices, duplicates = self._distinct_student_rows(prompts, responses, student_rows)
             else:
                 student_indices = list(range(student_rows))
-            # Keep q0 in one call. Add at most one teacher batch,
-            # only if its rows do not enlarge either padded sequence dimension.
-            # Remaining views use the existing cap; RPC count cannot increase
-            # versus a separate q0 call plus the same teacher queue.
+            # Score student rows together. Include teacher rows that fit within
+            # the same padded prompt and response lengths.
             max_p = max(map(len, prompts[:student_rows]))
             max_r = max(map(len, responses[:student_rows]))
             fused = [i for i in remaining if len(prompts[i]) <= max_p and len(responses[i]) <= max_r][:size]
@@ -399,7 +391,7 @@ class ISAEngine:
 
     def refresh_calibration(self, episodes, snapshot):
         if self.cfg.get("calibration_mode", "adaptive") == "fixed":
-            raise RuntimeError("fixed old curve mode forbids sampling/refitting calibration")
+            raise RuntimeError("cannot refit the calibration curve in fixed mode")
         selected = self.select(episodes)
         eligible, seen = [], set()
         for item in selected:
@@ -449,8 +441,7 @@ class ISAEngine:
             validation = calibration_metrics(curve, [eligible[i]["u"] for i in val_ids],
                                              [counts[i] for i in val_ids], [samples] * len(val_ids)) if val_ids else {}
         except ValueError as e:
-            # Fail closed. No preliminary coefficients and no stale curve silently
-            # passed off as a current calibration.
+            # A failed fit invalidates the curve for this snapshot.
             self.curve = None
             return {"valid": False, "reason": str(e), "snapshot": snapshot, "observations": data}
         self.curve = curve

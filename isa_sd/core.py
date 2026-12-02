@@ -1,4 +1,4 @@
-"""CPU-testable contracts: step parsing, source isolation, and soft credit."""
+"""Parse rollout steps, validate supervision facts, and adjust token advantages."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ def normalize(text: str) -> str:
 
 def answer_normalize(text: str) -> str:
     import string
-    # Match EviSD/search_r1_like_qa_em exactly: lower, NOT NFKC/casefold.
+    # EviSD exact match uses lowercasing, punctuation removal, and article removal.
     text = str(text).lower().translate(str.maketrans("", "", string.punctuation))
     return " ".join(re.sub(r"\b(a|an|the)\b", " ", text).split())
 
@@ -118,11 +118,10 @@ def parse_selection(raw: str) -> dict:
 
 
 def validate_focus(raw: str | dict, inp: SelectionInput) -> Focus:
-    """Conservative structural/lexical guard, NOT a proof of entailment.
+    """Check the fields and lexical grounding of a selected fact.
 
-    Semantic correctness of model-selected probe/target pairs still requires
-    sampled audit. In particular a target occurring in a quote is insufficient
-    to prove the selected relation; this limitation is reported explicitly.
+    A target can occur in cited evidence even when the passage supports a
+    different relation from the one asked about in the probe.
     """
     def reject(reason):
         return Focus(reason=reason)
@@ -146,7 +145,7 @@ def validate_focus(raw: str | dict, inp: SelectionInput) -> Focus:
         if not contains(inp.activity.reasoning + " " + inp.activity.action, anchor):
             return reject("anchor_not_in_activity")
         if inp.dataset == "nq":
-            # Do not invent subanswers from the final NQ answer alone.
+            # Natural Questions pairs the original question with an annotated answer.
             if normalize(probe).rstrip("?. ") != normalize(inp.question).rstrip("?. "):
                 return reject("nq_requires_original_question")
             if target not in inp.answers:
@@ -167,8 +166,7 @@ def validate_focus(raw: str | dict, inp: SelectionInput) -> Focus:
                 return reject("target_not_in_cited_sentence")
             if not any(contains(r["title"] + " " + r["sentence"], anchor) for r in cited):
                 return reject("anchor_not_in_cited_evidence")
-            # Only accept aliases explicitly grounded in reference text; do not
-            # trust freely invented aliases returned by the selector.
+            # Each additional alias must occur in a cited sentence.
             aliases = [target]
             for alias in value.get("target_aliases", []):
                 if isinstance(alias, str) and alias.strip() and any(contains(r["sentence"], alias) for r in cited):
@@ -309,8 +307,7 @@ def group_advantages(trajectories: list[dict]) -> dict[str, float]:
         groups[t["group_id"]][t["id"]] = float(t["reward"])
     out = {}
     for members in groups.values():
-        # Equal rewards have exactly zero advantage; avoid floating-point
-        # mean residuals (e.g. eight rewards of 0.2) creating phantom signal.
+        # Assign exact zeros for tied rewards to avoid rounding error in the mean.
         if len(set(members.values())) == 1:
             out.update({key: 0.0 for key in members})
             continue
