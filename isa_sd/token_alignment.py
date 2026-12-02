@@ -1,10 +1,7 @@
-"""Map allowed text spans onto sampled IDs without replacing their tokenization."""
-
 import json
 
 
 def _byte_alphabet():
-    # Inverse of the reversible byte alphabet used by ByteLevel decoders.
     visible = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
     codepoints = visible[:]
     missing = [b for b in range(256) if b not in visible]
@@ -27,13 +24,6 @@ def _is_byte_level(tokenizer):
 
 
 def mask_from_char_spans(tokenizer, ids, text, spans, diagnostics=None):
-    """Return a mask in ORIGINAL ID order; only fully contained tokens qualify.
-
-    Qwen's ByteLevel decoder exposes each sampled token's raw bytes, including
-    incomplete UTF-8 fragments. Verify the entire byte stream against the full
-    decode, then compare byte ranges. Never decode individual tokens to Unicode.
-    Other decoders retain the exact-ID/offset fallback, without guessing offsets.
-    """
     info = diagnostics if diagnostics is not None else {}
     info.clear()
     zeros = [0.0] * len(ids)
@@ -66,7 +56,6 @@ def mask_from_char_spans(tokenizer, ids, text, spans, diagnostics=None):
             chunks = [piece.encode("utf-8") if int(i) in added_ids else
                       bytes(_BYTE_VALUES[c] for c in piece)
                       for i, piece in zip(ids, pieces)]
-            # This also rejects malformed UTF-8 that decode() would replace by U+FFFD.
             if b"".join(chunks) != text.encode("utf-8"):
                 return reject("decoded_bytes_mismatch")
             offsets, position = [], 0

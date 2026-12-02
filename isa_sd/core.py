@@ -1,5 +1,3 @@
-"""Parse rollout steps, validate supervision facts, and adjust token advantages."""
-
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
@@ -18,7 +16,6 @@ def normalize(text: str) -> str:
 
 def answer_normalize(text: str) -> str:
     import string
-    # EviSD exact match uses lowercasing, punctuation removal, and article removal.
     text = str(text).lower().translate(str.maketrans("", "", string.punctuation))
     return " ".join(re.sub(r"\b(a|an|the)\b", " ", text).split())
 
@@ -46,11 +43,6 @@ class StepActivity:
 
 
 def parse_activity(text: str, phase: str = "decision") -> StepActivity:
-    """Parse one generation chunk; never expose post-search context to selection.
-
-    Generation stops at </search>, </step>, or </answer>. A search step is
-    deliberately split into pre-tool and post-tool chunks for causal training.
-    """
     text = text.strip()
     if phase == "post_search":
         match = re.fullmatch(r"<conclusion>([^<]*)</conclusion>\s*</step>", text, re.S)
@@ -63,7 +55,6 @@ def parse_activity(text: str, phase: str = "decision") -> StepActivity:
         ok = bool(final.group(1).strip())
         return StepActivity("final", action=final.group(1).strip(), valid=ok,
                             reason="" if ok else "empty_final_answer")
-    # Model-generated context is not accepted as retrieved evidence.
     pattern = r"<step>\s*<reasoning>([^<]*)</reasoning>\s*<(search|conclusion)>([^<]*)</\2>(\s*</step>)?\s*"
     match = re.fullmatch(pattern, text, re.S)
     if not match or not match.group(1).strip():
@@ -118,11 +109,6 @@ def parse_selection(raw: str) -> dict:
 
 
 def validate_focus(raw: str | dict, inp: SelectionInput) -> Focus:
-    """Check the fields and lexical grounding of a selected fact.
-
-    A target can occur in cited evidence even when the passage supports a
-    different relation from the one asked about in the probe.
-    """
     def reject(reason):
         return Focus(reason=reason)
     if not inp.activity.valid or inp.activity.kind not in ("search", "nonsearch"):
@@ -145,7 +131,6 @@ def validate_focus(raw: str | dict, inp: SelectionInput) -> Focus:
         if not contains(inp.activity.reasoning + " " + inp.activity.action, anchor):
             return reject("anchor_not_in_activity")
         if inp.dataset == "nq":
-            # Natural Questions pairs the original question with an annotated answer.
             if normalize(probe).rstrip("?. ") != normalize(inp.question).rstrip("?. "):
                 return reject("nq_requires_original_question")
             if target not in inp.answers:
@@ -166,7 +151,6 @@ def validate_focus(raw: str | dict, inp: SelectionInput) -> Focus:
                 return reject("target_not_in_cited_sentence")
             if not any(contains(r["title"] + " " + r["sentence"], anchor) for r in cited):
                 return reject("anchor_not_in_cited_evidence")
-            # Each additional alias must occur in a cited sentence.
             aliases = [target]
             for alias in value.get("target_aliases", []):
                 if isinstance(alias, str) and alias.strip() and any(contains(r["sentence"], alias) for r in cited):
@@ -181,7 +165,6 @@ def validate_focus(raw: str | dict, inp: SelectionInput) -> Focus:
         if inp.dataset != "nq" and re.match(r"^(?:is|are|was|were|do|does|did|has|have|had|can|could|will|would)\b", normalize(probe)):
             if answer_normalize(target) not in ("yes", "no"):
                 return reject("boolean_probe_target_mismatch")
-        # Only actual, complete tool blocks in the *visible prestate* are used.
         visible_docs = re.findall(r"<context>(.*?)</context>", inp.state_text, re.S)
         for doc in visible_docs:
             import html
@@ -198,7 +181,6 @@ def validate_focus(raw: str | dict, inp: SelectionInput) -> Focus:
 
 
 def verify_focus_verdict(raw: str, focus: Focus) -> Focus:
-    """Malformed/uncertain semantic review disables only local supervision."""
     try:
         verdict = json.loads(raw.strip())
         if not isinstance(verdict, dict):
@@ -214,7 +196,6 @@ def verify_focus_verdict(raw: str, focus: Focus) -> Focus:
 
 
 def answer_content_mask(tokenizer, ids, activity, *, diagnostics=None):
-    """Final answer content only, aligned to the original sampled token IDs."""
     zeros = [0.0] * len(ids)
     if diagnostics is not None:
         diagnostics.clear()
@@ -231,7 +212,6 @@ def answer_content_mask(tokenizer, ids, activity, *, diagnostics=None):
 
 
 def token_mask(tokenizer, ids: list[int], activity: StepActivity, focus: Focus, *, diagnostics=None) -> list[float]:
-    """Map action spans to original IDs; exclude tokens crossing allowed edges."""
     zeros = [0.0] * len(ids)
     if diagnostics is not None:
         diagnostics.clear()
@@ -299,7 +279,6 @@ def modulate(advantages, logp0, logpK, logpS, k, mask, response_mask,
 
 
 def group_advantages(trajectories: list[dict]) -> dict[str, float]:
-    """Normalize once per unique rollout, never once per step or padded row."""
     groups = {}
     for t in trajectories:
         if t["id"] in groups.setdefault(t["group_id"], {}):
@@ -307,7 +286,6 @@ def group_advantages(trajectories: list[dict]) -> dict[str, float]:
         groups[t["group_id"]][t["id"]] = float(t["reward"])
     out = {}
     for members in groups.values():
-        # Assign exact zeros for tied rewards to avoid rounding error in the mean.
         if len(set(members.values())) == 1:
             out.update({key: 0.0 for key in members})
             continue

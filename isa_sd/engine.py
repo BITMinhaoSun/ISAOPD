@@ -1,5 +1,3 @@
-"""Per-step selector, target probe, two teacher views and calibration refresh."""
-
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
@@ -37,20 +35,16 @@ class ISAEngine:
                 focus_client = ExternalFocusClient(api, http_error_log=http_error_log)
         if self.focus_provider == "actor" and focus_client is not None:
             raise ValueError("external focus client requires focus_provider=external_api")
-        # The external client selects facts. The student backend scores probes and teacher views.
         self.focus_client, self.focus_audit = focus_client, focus_audit
         from .calibration import configured_fixed_curve
         self.curve = configured_fixed_curve(settings, settings.get("model_path", "Qwen2.5-7B-Instruct"))
         self.snapshot = None
         self.cache = OrderedDict()
-        # Exact token keys, never a question-ID or text-only approximation.
-        # Only deterministic target NLL is cached, not sampled probe answers.
         self.probe_cache = OrderedDict()
         self.stats = Counter()
 
     def _focus_prompt(self, messages, max_tokens):
         if self.focus_provider == "external_api":
-            # The API accepts messages, never token IDs from the student tokenizer.
             return messages
         ids = chat_ids(self.tokenizer, messages)
         return ids if len(ids) + max_tokens <= self.cfg["max_model_len"] else None
@@ -65,14 +59,12 @@ class ISAEngine:
                                                      seed=int(self.cfg["seed"]))
             except Exception as exc:
                 from .selector_api import ExternalFocusError
-                # Never put arbitrary transport messages or response bodies in logs.
                 code = exc.code if isinstance(exc, ExternalFocusError) else "unexpected_client_error"
                 if self.focus_audit:
                     error_record = dict(snapshot=self.snapshot, stage=stage, event="api_error",
                                         error_code=code, pending_requests=len(entries),
                                         index=None, attempts=None, status_code=None, finish_reason=None)
                     if isinstance(exc, ExternalFocusError):
-                        # The error index identifies a request within this batch.
                         if type(exc.index) is int and 0 <= exc.index < len(entries):
                             error_record.update(index=exc.index, key=entries[exc.index][0])
                         if type(exc.attempts) is int and 0 <= exc.attempts <= 20:
@@ -180,7 +172,6 @@ class ISAEngine:
                     continue
                 if not chunk.activity.valid or chunk.activity.kind not in ("search", "nonsearch"):
                     continue
-                # Check eligibility for supervision at the current action.
                 if not opd_gate_open(ep, chunk, "local_valid"):
                     item["focus"] = Focus(reason="opd_gate_closed")
                     continue
@@ -191,7 +182,6 @@ class ISAEngine:
                     item["focus"] = Focus(reason="no_reference_evidence")
                     continue
                 if self.focus_provider == "external_api" and inp.dataset == "nq":
-                    # NQ provides an annotated answer for the original question.
                     if inp.activity.kind != "search":
                         item["focus"] = Focus(reason="nq_nonsearch_no_assertion_mapping")
                         self.stats["focus/nq_nonsearch_skipped"] += 1
@@ -227,7 +217,6 @@ class ISAEngine:
                                            actor_seed=self.cfg["seed"] + self.snapshot)
             for (key, _), output in zip(entries, outputs):
                 if getattr(output, "api_failed", False):
-                    # A failed selection falls back to GRPO for its chunks in this batch.
                     failed_keys.add(key)
                     self.stats["focus_api/grpo_fallback_requests"] += 1
                     if self.focus_audit:
@@ -238,7 +227,6 @@ class ISAEngine:
                 self.cache[key] = (validate_external_focus if self.focus_provider == "external_api" else validate_focus)(output.text, keys[key]["input"])
                 self._observe_focus(key, keys[key], output, self.cache[key], stage="selection",
                                     messages=(external_selection_messages(keys[key]["input"]) if self.focus_provider == "external_api" else selection_messages(keys[key]["input"])))
-        # The actor can optionally review selected facts against the cited evidence.
         if self.cfg.get("verify_focus", False):
             reviews = []
             for key, item in keys.items():
@@ -289,7 +277,6 @@ class ISAEngine:
 
     @staticmethod
     def _distinct_student_rows(prompts, responses, count):
-        # Matching rows must share both the prompt and the response within this call.
         first = {}
         duplicates = {}
         for i in range(count):
@@ -312,8 +299,6 @@ class ISAEngine:
                 student_indices, duplicates = self._distinct_student_rows(prompts, responses, student_rows)
             else:
                 student_indices = list(range(student_rows))
-            # Score student rows together. Include teacher rows that fit within
-            # the same padded prompt and response lengths.
             max_p = max(map(len, prompts[:student_rows]))
             max_r = max(map(len, responses[:student_rows]))
             fused = [i for i in remaining if len(prompts[i]) <= max_p and len(responses[i]) <= max_r][:size]
@@ -424,8 +409,6 @@ class ISAEngine:
                 aliases = eligible[owner]["focus"].aliases
                 counts[owner] += int(bool(text) and any(answer_normalize(text) == answer_normalize(a) for a in aliases))
                 answers[owner].append(text)
-        # Hold out whole questions inside the calibration pool, not random steps
-        # of a question also used in the fit.
         qids = sorted({x["input"].question_id for x in eligible})
         rng.shuffle(qids)
         holdout = set(qids[:max(1, len(qids) // 5)])
@@ -441,7 +424,6 @@ class ISAEngine:
             validation = calibration_metrics(curve, [eligible[i]["u"] for i in val_ids],
                                              [counts[i] for i in val_ids], [samples] * len(val_ids)) if val_ids else {}
         except ValueError as e:
-            # A failed fit invalidates the curve for this snapshot.
             self.curve = None
             return {"valid": False, "reason": str(e), "snapshot": snapshot, "observations": data}
         self.curve = curve
@@ -451,11 +433,6 @@ class ISAEngine:
         return self.score_update(selected, [])[0]
 
     def score_update(self, selected, student_chunks):
-        """Return views and q0 in original row order, from one scoring queue.
-
-        Caller must keep actor weights frozen until the whole queue completes,
-        and begin a new snapshot before scoring after each optimizer update.
-        """
         curve_available = self.curve is not None and self.curve.available_at(self.snapshot, self.cfg.get("calibration_max_age"))
         if not curve_available:
             for item in selected:
@@ -494,8 +471,6 @@ class ISAEngine:
             except ValueError:
                 item["focus"] = Focus(reason="probe_context_overflow")
                 continue
-            # Probe and teacher logits are independent forward passes on the
-            # same frozen snapshot. Queue together; only mixing needs probe k.
             item["token_mapping"] = {}
             item["mask"] = token_mask(self.tokenizer, chunk.response_ids, chunk.activity, f,
                                       diagnostics=item["token_mapping"])
@@ -505,8 +480,6 @@ class ISAEngine:
             view_prompts = []
             try:
                 for view in ("K", "S"):
-                    # Prefix IDs are prepended; the original IDs are never
-                    # decoded/re-tokenized or truncated to fit a teacher hint.
                     prefix = encode(self.tokenizer, teacher_hint(f, view) + "\n")
                     p = prefix + chunk.prompt_ids
                     if len(p) + len(chunk.response_ids) > self.cfg["max_model_len"]:
